@@ -5,7 +5,10 @@ print("# groupby-polars.py", flush=True)
 import os
 import gc
 import timeit
-import contextlib
+
+os.environ["POLARS_OOC_SPILL_DIR"] = os.environ["SPILL_DIR"] + "/polars-ooc"
+os.environ["POLARS_OOC_MEMORY_BUDGET_FRACTION"] = "0.9"
+
 import polars as pl
 from polars import col
 
@@ -27,23 +30,18 @@ machine_type = os.environ["MACHINE_TYPE"]
 src_grp = os.path.join("data", data_name + ".csv")
 print("loading dataset %s" % data_name, flush=True)
 
-# Stream the CSV straight to IPC without ever materializing the full frame in RAM.
-# sink_ipc runs the streaming engine, so peak memory stays bounded regardless of file size.
-# compression="uncompressed" keeps the IPC file zero-copy mmap-able for the queries below.
-# Newer polars encodes Categoricals globally (pl.Categories) and deprecates StringCache.
-with (contextlib.nullcontext() if hasattr(pl, "Categories") else pl.StringCache()):
-    (pl.scan_csv(src_grp, schema_overrides={"id4":pl.Int32, "id5":pl.Int32, "id6":pl.Int32, "v1":pl.Int32, "v2":pl.Int32, "v3":pl.Float64})
-       .with_columns(pl.col(["id1", "id2", "id3"]).cast(pl.Categorical))
-       .sink_ipc(f"{spill_dir}/tmp.ipc", compression="uncompressed"))
-
 scale_factor = data_name.replace("G1_","")[:4].replace("_", "")
 on_disk = 'TRUE' if (machine_type == "c6id.4xlarge" and float(scale_factor) >= 1e9) else 'FALSE'
 
-# Keep x lazy and backed by the memory-mapped IPC file; the queries below collect with the
-# streaming engine so group-by state can spill to disk instead of exhausting RAM.
-x = pl.scan_ipc(f"{spill_dir}/tmp.ipc")
+schema = {"id1":pl.Categorical, "id2":pl.Categorical, "id3":pl.String, "id4":pl.Int32, "id5":pl.Int32, "id6":pl.Int32, "v1":pl.Int32, "v2":pl.Int32, "v3":pl.Float32}
 
-# materialize row count without pulling the whole frame into memory
+if on_disk == 'TRUE':
+  # Data does not fit in memory: convert to an IPC file and query it lazily, spilling to disk as needed.
+  pl.scan_csv(src_grp, schema_overrides=schema).sink_ipc(f"{spill_dir}/tmp.ipc", compression="uncompressed")
+  x = pl.scan_ipc(f"{spill_dir}/tmp.ipc")
+else:
+  x = pl.read_csv(src_grp, schema_overrides=schema).lazy()
+
 in_rows = x.select(pl.len()).collect(engine="streaming").item()
 print(in_rows, flush=True)
 
@@ -235,7 +233,7 @@ del ans
 question = "largest two v3 by id6" # q8
 gc.collect()
 t_start = timeit.default_timer()
-ans = x.drop_nulls("v3").group_by("id6").agg(col("v3").top_k(2).alias("largest2_v3")).explode("largest2_v3").collect(engine="streaming")
+ans = x.drop_nulls("v3").select("id6", col("v3").alias("largest2_v3")).filter(col("largest2_v3").rank("ordinal", descending=True).over("id6") <= 2).collect(engine="streaming")
 print(ans.shape, flush=True)
 t = timeit.default_timer() - t_start
 m = memory_usage()
@@ -246,7 +244,7 @@ write_log(task=task, data=data_name, in_rows=in_rows, question=question, out_row
 del ans
 gc.collect()
 t_start = timeit.default_timer()
-ans = x.drop_nulls("v3").group_by("id6").agg(col("v3").top_k(2).alias("largest2_v3")).explode("largest2_v3").collect(engine="streaming")
+ans = x.drop_nulls("v3").select("id6", col("v3").alias("largest2_v3")).filter(col("largest2_v3").rank("ordinal", descending=True).over("id6") <= 2).collect(engine="streaming")
 print(ans.shape, flush=True)
 t = timeit.default_timer() - t_start
 m = memory_usage()
