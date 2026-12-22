@@ -5,7 +5,10 @@ print("# join-polars.py", flush=True)
 import os
 import gc
 import timeit
-import contextlib
+
+os.environ["POLARS_OOC_SPILL_DIR"] = os.environ["SPILL_DIR"] + "/polars-ooc"
+os.environ["POLARS_OOC_MEMORY_BUDGET_FRACTION"] = "0.9"
+
 import polars as pl
 
 exec(open("./_helpers/helpers.py").read())
@@ -35,34 +38,27 @@ print("loading datasets " + data_name + ", " + y_data_name[0] + ", " + y_data_na
 spill_dir = os.environ["SPILL_DIR"] + "/polars-join"
 os.makedirs(spill_dir, exist_ok=True)
 
-# Stream each CSV straight to IPC without ever materializing the full frame in RAM.
-# sink_ipc runs the streaming engine, so peak memory stays bounded regardless of file size.
-# All four sinks share one StringCache so the Categorical id columns are encoded consistently
-# across tables for the joins below. compression="uncompressed" keeps the IPC files zero-copy
-# mmap-able for the queries.
-# Newer polars encodes Categoricals globally (pl.Categories) and deprecates StringCache.
-with (contextlib.nullcontext() if hasattr(pl, "Categories") else pl.StringCache()):
-  (pl.scan_csv(src_jn_x, schema_overrides={"id1":pl.Int32, "id2":pl.Int32, "id3":pl.Int32, "v1":pl.Float32})
-     .with_columns(pl.col(["id4", "id5", "id6"]).cast(pl.Categorical))
-     .sink_ipc(f"{spill_dir}/x.ipc", compression="uncompressed"))
-  (pl.scan_csv(src_jn_y[0], schema_overrides={"id1":pl.Int32, "v2":pl.Float32})
-     .with_columns(pl.col("id4").cast(pl.Categorical))
-     .sink_ipc(f"{spill_dir}/small.ipc", compression="uncompressed"))
-  (pl.scan_csv(src_jn_y[1], schema_overrides={"id1":pl.Int32, "id2":pl.Int32, "v2":pl.Float32})
-     .with_columns(pl.col(["id4", "id5"]).cast(pl.Categorical))
-     .sink_ipc(f"{spill_dir}/medium.ipc", compression="uncompressed"))
-  (pl.scan_csv(src_jn_y[2], schema_overrides={"id1":pl.Int32, "id2":pl.Int32, "id3":pl.Int32, "v2":pl.Float32})
-     .with_columns(pl.col(["id4", "id5", "id6"]).cast(pl.Categorical))
-     .sink_ipc(f"{spill_dir}/big.ipc", compression="uncompressed"))
+x_schema = {"id1":pl.Int32, "id2":pl.Int32, "id3":pl.Int32, "id4":pl.Categorical, "id5":pl.Categorical, "id6":pl.String, "v1":pl.Float32}
+small_schema = {"id1":pl.Int32, "id4":pl.Categorical, "v2":pl.Float32}
+medium_schema = {"id1":pl.Int32, "id2":pl.Int32, "id4":pl.Categorical, "id5":pl.Categorical, "v2":pl.Float32}
+big_schema = {"id1":pl.Int32, "id2":pl.Int32, "id3":pl.Int32, "id4":pl.Categorical, "id5":pl.Categorical, "id6":pl.String, "v2":pl.Float32}
 
-# Keep everything lazy and backed by the memory-mapped IPC files; the joins below collect with
-# the streaming engine so join state can spill to disk instead of exhausting RAM.
-x = pl.scan_ipc(f"{spill_dir}/x.ipc")
-small = pl.scan_ipc(f"{spill_dir}/small.ipc")
-medium = pl.scan_ipc(f"{spill_dir}/medium.ipc")
-big = pl.scan_ipc(f"{spill_dir}/big.ipc")
+if on_disk == 'TRUE':
+  # Data does not fit in memory: convert to IPC files and query those lazily, spilling to disk as needed.
+  pl.scan_csv(src_jn_x, schema_overrides=x_schema).sink_ipc(f"{spill_dir}/x.ipc", compression="uncompressed")
+  pl.scan_csv(src_jn_y[0], schema_overrides=small_schema).sink_ipc(f"{spill_dir}/small.ipc", compression="uncompressed")
+  pl.scan_csv(src_jn_y[1], schema_overrides=medium_schema).sink_ipc(f"{spill_dir}/medium.ipc", compression="uncompressed")
+  pl.scan_csv(src_jn_y[2], schema_overrides=big_schema).sink_ipc(f"{spill_dir}/big.ipc", compression="uncompressed")
+  x = pl.scan_ipc(f"{spill_dir}/x.ipc")
+  small = pl.scan_ipc(f"{spill_dir}/small.ipc")
+  medium = pl.scan_ipc(f"{spill_dir}/medium.ipc")
+  big = pl.scan_ipc(f"{spill_dir}/big.ipc")
+else:
+  x = pl.read_csv(src_jn_x, schema_overrides=x_schema).lazy()
+  small = pl.read_csv(src_jn_y[0], schema_overrides=small_schema).lazy()
+  medium = pl.read_csv(src_jn_y[1], schema_overrides=medium_schema).lazy()
+  big = pl.read_csv(src_jn_y[2], schema_overrides=big_schema).lazy()
 
-# materialize row counts without pulling the whole frames into memory
 in_rows = x.select(pl.len()).collect(engine="streaming").item()
 print(in_rows, flush=True)
 print(small.select(pl.len()).collect(engine="streaming").item(), flush=True)
